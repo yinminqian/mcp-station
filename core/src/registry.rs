@@ -53,10 +53,24 @@ pub struct Member {
     pub prefix: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// 客户端会话。只放在内存里：客户端名编在会话 id 里（见 northbound 的 `new_session_id`），内核重启后从 id 解回来，不用写盘。
+#[derive(Clone, Debug)]
 pub struct SessionInfo {
     pub client: String,
     pub route: Route,
+    /// 最近一次带这个会话 id 的请求时间（Unix 秒）。
+    pub last_seen: f64,
+}
+
+/// 会话空闲多久算断开：从会话表里移除，也不再计入"N 个连接"。移除不丢东西——客户端再来请求会被接管，名字从 id 解回来。
+pub const SESSION_IDLE: Duration = Duration::from_secs(24 * 3600);
+/// 会话数的保险丝，防某个客户端死循环 initialize。超了按最近活动淘汰到九成。
+const MAX_SESSIONS: usize = 5000;
+
+/// 旧版内核写的 sessions.json 里的一条，只取名字（新内核不再写这个文件）。
+#[derive(Deserialize)]
+struct LegacySession {
+    client: String,
 }
 
 struct Up {
@@ -93,6 +107,8 @@ pub struct Registry {
     config_error: RwLock<Option<String>>,
     ups: RwLock<BTreeMap<String, Up>>,
     pub sessions: DashMap<String, SessionInfo>,
+    /// 旧版 sessions.json 里的 会话 id → 客户端名。升级后过渡用：旧内核开的会话被接管时还认得名字，文件过期后清空。
+    legacy_clients: Mutex<HashMap<String, String>>,
     pub events: Events,
     pub calls: Calls,
     pub gateway: Mutex<Gateway>,
@@ -107,10 +123,6 @@ impl Registry {
     pub fn new(loaded: config::Loaded, login_path: Option<String>, shutdown: CancellationToken) -> (Arc<Self>, tokio::sync::watch::Receiver<u16>) {
         let port = loaded.cfg.port;
         let (port_tx, port_rx) = tokio::sync::watch::channel(port);
-        let sessions: Vec<(String, SessionInfo)> = std::fs::read(crate::paths::sessions())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
         let reg = Arc::new(Self {
             inflight: DashMap::new(),
             progress: DashMap::new(),
@@ -118,7 +130,8 @@ impl Registry {
             cfg: RwLock::new(loaded.cfg),
             config_error: RwLock::new(loaded.error),
             ups: RwLock::new(BTreeMap::new()),
-            sessions: sessions.into_iter().collect(),
+            sessions: DashMap::new(),
+            legacy_clients: Mutex::new(load_legacy_sessions()),
             events: Events::new(),
             calls: Calls::load(),
             gateway: Mutex::new(Gateway { port, error: None }),
@@ -272,6 +285,10 @@ impl Registry {
 
     pub fn session_open(&self, id: String, info: SessionInfo) {
         self.sessions.insert(id, info);
+        // len() 要在 insert 的分片锁放掉之后调，不然同一分片会死锁
+        if self.sessions.len() > MAX_SESSIONS {
+            self.prune_sessions();
+        }
         self.sessions_changed();
     }
 
@@ -281,17 +298,52 @@ impl Registry {
         }
     }
 
-    fn sessions_changed(&self) {
-        let all: Vec<(String, SessionInfo)> = self.sessions.iter().map(|e| (e.key().clone(), e.value().clone())).collect();
-        if let Ok(data) = serde_json::to_vec(&all) {
-            let _ = config::write_atomic(&crate::paths::sessions(), &data);
+    /// 已知会话：记下这次活动，返回客户端名。不认识返回 None（由调用方接管）。只动内存。
+    pub fn session_touch(&self, id: &str) -> Option<String> {
+        let mut s = self.sessions.get_mut(id)?;
+        s.last_seen = upstream::now();
+        Some(s.client.clone())
+    }
+
+    /// 旧版内核开的会话叫什么（只在升级后的过渡期有）。
+    pub fn legacy_client(&self, id: &str) -> Option<String> {
+        self.legacy_clients.lock().unwrap().get(id).cloned()
+    }
+
+    /// 移除空闲超过 SESSION_IDLE 的会话；还超上限就按最近活动淘汰到九成。每小时一次，加上开会话时超上限。
+    pub fn prune_sessions(&self) {
+        let before = self.sessions.len();
+        let cutoff = upstream::now() - SESSION_IDLE.as_secs_f64();
+        self.sessions.retain(|_, s| s.last_seen >= cutoff);
+        if self.sessions.len() > MAX_SESSIONS {
+            let mut seen: Vec<(f64, String)> = self.sessions.iter().map(|e| (e.value().last_seen, e.key().clone())).collect();
+            seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let excess = seen.len() - MAX_SESSIONS * 9 / 10;
+            for (_, id) in seen.into_iter().take(excess) {
+                self.sessions.remove(&id);
+            }
         }
+        if self.sessions.len() != before {
+            self.sessions_changed();
+        }
+    }
+
+    /// 旧版 sessions.json 过了过渡期（logfile::KEEP）就删掉，名字表一起清空。
+    pub fn drop_legacy_sessions_if_old(&self) {
+        if legacy_sessions_expired() {
+            let _ = std::fs::remove_file(crate::paths::sessions());
+            self.legacy_clients.lock().unwrap().clear();
+        }
+    }
+
+    fn sessions_changed(&self) {
         self.events.emit(Event::Core);
         self.events.emit(Event::Services);
     }
 
     fn sessions_on(&self, f: impl Fn(&Route) -> bool) -> usize {
-        self.sessions.iter().filter(|e| f(&e.value().route)).count()
+        let cutoff = upstream::now() - SESSION_IDLE.as_secs_f64();
+        self.sessions.iter().filter(|e| e.value().last_seen >= cutoff && f(&e.value().route)).count()
     }
 
     // ── 给控制接口的 JSON ─────────────────────────────────────
@@ -439,6 +491,32 @@ fn merge(mut a: Value, b: Value) -> Value {
     a
 }
 
+/// 读旧版 sessions.json 的 id → 名字，过了过渡期或读不了就是空表。只在启动时读一次，新内核从不写它。
+fn load_legacy_sessions() -> HashMap<String, String> {
+    if legacy_sessions_expired() {
+        return HashMap::new();
+    }
+    std::fs::read(crate::paths::sessions()).map(|b| parse_legacy_sessions(&b)).unwrap_or_default()
+}
+
+fn parse_legacy_sessions(bytes: &[u8]) -> HashMap<String, String> {
+    serde_json::from_slice::<Vec<(String, LegacySession)>>(bytes)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, s)| s.client != crate::northbound::UNKNOWN_CLIENT)
+        .map(|(id, s)| (id, s.client))
+        .collect()
+}
+
+/// 旧文件的修改时间就是旧内核最后一次写它的时间（约等于升级的时刻），超过 logfile::KEEP 算过期。文件不在也算。
+fn legacy_sessions_expired() -> bool {
+    let modified = std::fs::metadata(crate::paths::sessions()).and_then(|m| m.modified());
+    match modified {
+        Ok(t) => t.elapsed().unwrap_or_default() > crate::logfile::KEEP,
+        Err(_) => true,
+    }
+}
+
 /// 上游的清单变了之后重新拉（经它的 actor 发请求）。
 async fn refetch(h: &UpstreamHandle) -> Option<Catalog> {
     async fn list(h: &UpstreamHandle, method: &str, key: &str) -> Vec<Value> {
@@ -469,4 +547,19 @@ async fn refetch(h: &UpstreamHandle) -> Option<Catalog> {
         c.templates = list(h, "resources/templates/list", "resourceTemplates").await;
     }
     Some(c)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn 旧版会话文件只读出名字() {
+        let raw = r#"[["a",{"client":"claude-code 2.1.332","route":{"kind":"single","name":"iterm"}}],
+                      ["b",{"client":"未知客户端","route":{"kind":"default"}}],
+                      ["c",{"client":"Cursor 1.0","route":{"kind":"named","name":"ios"}}]]"#;
+        let m = super::parse_legacy_sessions(raw.as_bytes());
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["a"], "claude-code 2.1.332");
+        assert_eq!(m["c"], "Cursor 1.0");
+        assert!(super::parse_legacy_sessions(b"not json").is_empty());
+    }
 }

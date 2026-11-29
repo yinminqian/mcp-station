@@ -4,7 +4,9 @@
 //! - 只监听 127.0.0.1；Host 只认 localhost、127.0.0.1、host.docker.internal（加上配置里的 allowedHosts），
 //!   带浏览器 Origin 头的请求一律拒绝——防网页借浏览器打本机端口（DNS rebinding）。
 //! - 不认识的 Mcp-Session-Id 直接接管，不回 404：会话里只有地址和客户端名，内核重启（升级、崩溃）后可以原地重建，
-//!   客户端不用重新握手。会话也写进 sessions.json，重启后还认得客户端名字。
+//!   客户端不用重新握手。会话只在内存里：客户端名编在会话 id 里（`new_session_id`），重启后从 id 解回来，
+//!   不写盘（以前每开关一个会话就整份重写 sessions.json，会话又只增不减，积到 9 万条、一天写 10 GB）。
+//!   空闲超过 registry::SESSION_IDLE 的会话从表里移除，客户端再来时照样接管。
 //! - POST 的响应一般用 application/json。请求带了 `_meta.progressToken`、客户端也接受 SSE 时改用 SSE：
 //!   先推上游发来的进度（token 换回客户端的），最后推结果。GET（服务器推送流）回 405。
 //! - 客户端发来 notifications/cancelled 时转给正在跑这个请求的上游（见 router::cancel）。
@@ -25,7 +27,9 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const SESSION_HEADER: &str = "mcp-session-id";
-const UNKNOWN_CLIENT: &str = "未知客户端";
+pub(crate) const UNKNOWN_CLIENT: &str = "未知客户端";
+/// 客户端名最多留多少字节（clientInfo 是客户端随便报的，会进每条调用记录和会话 id）。
+const CLIENT_MAX: usize = 64;
 
 pub fn app(reg: Arc<Registry>) -> axum::Router {
     axum::Router::new()
@@ -146,18 +150,18 @@ async fn handle(State(reg): State<Arc<Registry>>, method: Method, uri: Uri, head
             .filter_map(|v| v.and_then(Value::as_str))
             .collect::<Vec<_>>()
             .join(" ");
-        let client = if client.is_empty() { UNKNOWN_CLIENT.to_string() } else { client };
-        let id = uuid::Uuid::new_v4().to_string();
-        reg.session_open(id.clone(), SessionInfo { client: client.clone(), route: route.clone() });
+        let client = clean_client(&client);
+        let id = new_session_id(&client);
+        reg.session_open(id.clone(), SessionInfo { client: client.clone(), route: route.clone(), last_seen: crate::upstream::now() });
         (Some(id), client)
     } else if let Some(sid) = sid {
-        let known = reg.sessions.get(&sid).map(|s| s.client.clone());
-        let client = match known {
+        let client = match reg.session_touch(&sid) {
             Some(c) => c,
             None => {
-                // 接管：内核重启前的会话，或者别的网关开的会话。
-                reg.session_open(sid.clone(), SessionInfo { client: UNKNOWN_CLIENT.into(), route: route.clone() });
-                UNKNOWN_CLIENT.into()
+                // 接管：内核重启前的会话、空闲太久被移除的会话，或者别的网关开的会话。名字先从 id 里解，再查旧版文件。
+                let c = client_from_id(&sid).or_else(|| reg.legacy_client(&sid)).unwrap_or_else(|| UNKNOWN_CLIENT.into());
+                reg.session_open(sid.clone(), SessionInfo { client: c.clone(), route: route.clone(), last_seen: crate::upstream::now() });
+                c
             }
         };
         (Some(sid), client)
@@ -193,6 +197,41 @@ async fn handle(State(reg): State<Arc<Registry>>, method: Method, uri: Uri, head
     resp
 }
 
+/// 去掉控制字符，按字符边界截到 CLIENT_MAX 字节；空了就是未知客户端。
+fn clean_client(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars().filter(|c| !c.is_control()) {
+        if out.len() + ch.len_utf8() > CLIENT_MAX {
+            break;
+        }
+        out.push(ch);
+    }
+    let out = out.trim().to_string();
+    if out.is_empty() { UNKNOWN_CLIENT.to_string() } else { out }
+}
+
+/// 会话 id：`<uuid>.<客户端名 UTF-8 的十六进制>`，未知客户端只有 uuid。
+/// 客户端每次请求都带着它，内核重启后从 id 里解回名字，所以会话不用写盘。十六进制保证是规范要求的可见 ASCII。
+fn new_session_id(client: &str) -> String {
+    let uuid = uuid::Uuid::new_v4().to_string();
+    if client == UNKNOWN_CLIENT {
+        return uuid;
+    }
+    let hex: String = client.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("{uuid}.{hex}")
+}
+
+/// 从会话 id 里解出客户端名；不是本网关的格式（没有后缀、坏的十六进制、不是 UTF-8）就是 None。
+fn client_from_id(sid: &str) -> Option<String> {
+    let (_, hex) = sid.rsplit_once('.')?;
+    if hex.is_empty() || hex.len() % 2 != 0 || hex.len() > CLIENT_MAX * 2 {
+        return None;
+    }
+    let bytes = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()?;
+    let name = clean_client(&String::from_utf8(bytes).ok()?);
+    (name != UNKNOWN_CLIENT).then_some(name)
+}
+
 /// 用 SSE 回一个请求：进度通知和最终结果都走同一个通道，结果发出后所有发送端都释放，流自然结束。
 fn stream_reply(reg: Arc<Registry>, msg: Message, route: Route, client: String, session_id: Option<String>) -> Response {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
@@ -223,5 +262,42 @@ mod tests {
         assert_eq!(route_of("/s/ios/mcp"), Some(Route::Named("ios".into())));
         assert_eq!(route_of("/servers/iterm/mcp/"), Some(Route::Single("iterm".into())));
         assert_eq!(route_of("/servers/iterm"), None);
+    }
+
+    #[test]
+    fn 会话id带名字往返() {
+        for name in ["claude-code 2.1.332", "Cursor 1.0", "中文客户端 v2"] {
+            let id = new_session_id(name);
+            assert!(id.chars().all(|c| c.is_ascii_graphic()), "{id}");
+            assert!(HeaderValue::from_str(&id).is_ok());
+            assert_eq!(client_from_id(&id).as_deref(), Some(name));
+        }
+    }
+
+    #[test]
+    fn 未知客户端的id只有uuid() {
+        let id = new_session_id(UNKNOWN_CLIENT);
+        assert!(!id.contains('.'));
+        assert_eq!(client_from_id(&id), None);
+    }
+
+    #[test]
+    fn 别人的id解不出名字() {
+        assert_eq!(client_from_id("3f2a1c9e-0000-4000-8000-000000000000"), None);
+        assert_eq!(client_from_id("abc."), None);
+        assert_eq!(client_from_id("abc.zz"), None);
+        assert_eq!(client_from_id("abc.616"), None);
+        assert_eq!(client_from_id("abc.ff"), None); // 不是 UTF-8
+        assert_eq!(client_from_id("abc.0a0d"), None); // 只有控制字符
+    }
+
+    #[test]
+    fn 客户端名清理() {
+        assert_eq!(clean_client(""), UNKNOWN_CLIENT);
+        assert_eq!(clean_client("  a\nb\t "), "ab");
+        let long = "名".repeat(100);
+        let c = clean_client(&long);
+        assert!(c.len() <= CLIENT_MAX);
+        assert!(c.chars().all(|ch| ch == '名'));
     }
 }

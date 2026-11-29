@@ -130,6 +130,8 @@ async fn serve() {
                 tick.tick().await;
                 logfile::prune();
                 reg.calls.prune();
+                reg.prune_sessions();
+                reg.drop_legacy_sessions_if_old();
             }
         });
     }
