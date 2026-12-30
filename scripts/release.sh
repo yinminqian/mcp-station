@@ -26,7 +26,8 @@ echo "==> 测试"
 (cd "$ROOT/core" && cargo test -q)
 
 echo "==> 打包"
-"$ROOT/scripts/build-app.sh"
+# 公开的包固定用 ad-hoc：本机的开发证书过不了 Gatekeeper，还会把证书上的姓名 / 邮箱带进安装包
+MCPSTATION_SIGN_ID=- "$ROOT/scripts/build-app.sh"
 INFO="$APP/Contents/Info.plist"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO")"
 BUILD_NUMBER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$INFO")"

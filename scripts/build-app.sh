@@ -10,13 +10,24 @@
 # 内核放在 App 包的 Contents/Resources/mcp-core；App 发现内核没装会自动装（复制到数据目录、写 LaunchAgent）。
 # 重装 App 不会打断正在跑的内核（它跑的是数据目录里的那份），要升级内核加 --install-core 或在 App 里点「重启」。
 #
-# v1 只做 ad-hoc 签名（codesign -s -），不用证书；以后用用户本人账号签名时只改 SIGN_ID。
+# 签名：默认 ad-hoc，不用证书。ad-hoc 每次编译标识都变，屏幕录制 / 辅助功能这类权限会作废；
+# 自己长期用可以指定一张固定证书（SHA-1），只记在本机、不进仓库：
+#   git config mcpstation.signId <SHA-1>        （security find-identity -v -p codesigning 查）
+# 钥匙串里没这张证书就退回 ad-hoc。环境变量 MCPSTATION_SIGN_ID 优先（"-" 即 ad-hoc，release.sh 用它）。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="MCP Station"
 BUNDLE_ID="com.example.mcp-station"
-SIGN_ID="-"
+LOCAL_SIGN_ID="$(git -C "$ROOT" config mcpstation.signId 2>/dev/null || true)"
+if [ -n "${MCPSTATION_SIGN_ID:-}" ]; then
+  SIGN_ID="$MCPSTATION_SIGN_ID"
+elif [ -n "$LOCAL_SIGN_ID" ] && security find-identity -v -p codesigning 2>/dev/null | grep -q "$LOCAL_SIGN_ID"; then
+  SIGN_ID="$LOCAL_SIGN_ID"
+else
+  SIGN_ID="-"
+fi
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 CONFIG=release
 INSTALL=0
 INSTALL_CORE=0
@@ -88,10 +99,10 @@ if [ -f "$ROOT/app/Resources/AppIcon.icns" ]; then
 fi
 
 # 包里的可执行文件和框架先单独签，再签整个包
-codesign --force --sign "$SIGN_ID" --timestamp=none "$OUT/Contents/Resources/mcp-core"
+codesign --force --sign "$SIGN_ID" --identifier "$BUNDLE_ID.core" --timestamp=none "$OUT/Contents/Resources/mcp-core"
 codesign --force --deep --sign "$SIGN_ID" --timestamp=none "$OUT/Contents/Frameworks/Sparkle.framework"
 codesign --force --sign "$SIGN_ID" --timestamp=none "$OUT"
-echo "已构建：${OUT}（${CONFIG}）"
+echo "已构建：${OUT}（${CONFIG}，签名 ${SIGN_ID}）"
 
 if [ "$INSTALL" = 1 ]; then
   DEST="/Applications/$APP_NAME.app"
@@ -106,9 +117,17 @@ if [ "$INSTALL" = 1 ]; then
     rm -rf "$DEST"
   fi
   ditto "$OUT" "$DEST"
+  "$LSREGISTER" -f "$DEST" 2>/dev/null || true
   echo "已安装：${DEST}"
 fi
 
 if [ "$INSTALL_CORE" = 1 ]; then
   "$OUT/Contents/Resources/mcp-core" install --restart
+fi
+
+# 装好以后删掉 build 里那份，不然 Spotlight / 启动台会收录成第二个「MCP Station」
+# （只在 --install 时删；release.sh 不带 --install，要用 build 里的包打 DMG）
+if [ "$INSTALL" = 1 ]; then
+  "$LSREGISTER" -u "$OUT" 2>/dev/null || true
+  rm -rf "$OUT"
 fi
