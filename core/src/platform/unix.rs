@@ -25,12 +25,13 @@ pub const BASE_ENV: &[&str] = &[
 ];
 
 /// 从用户的登录 shell 读一次 PATH。launchd 和图形界面拿到的 PATH 很短，没有 Homebrew、nvm，npx / uvx 都找不到。
+/// 超时给 30 秒：开机自启时系统正忙，zsh 初始化实测会超过 5 秒，超时就只能退回 launchd 的 PATH。
 pub async fn login_path() -> Option<String> {
     let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| {
         if cfg!(target_os = "macos") { "/bin/zsh".into() } else { "/bin/sh".into() }
     });
     let out = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(30),
         tokio::process::Command::new(shell)
             .args(["-ilc", "printf '\\n__MCPSTATION_PATH__%s' \"$PATH\""])
             .stdin(std::process::Stdio::null())

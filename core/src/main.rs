@@ -99,6 +99,9 @@ async fn serve() {
         tracing::error!("配置文件读不了，用上一份能用的备份运行，并拒绝写入：{e}");
     }
     let login_path = platform::login_path().await;
+    if login_path.is_none() {
+        tracing::warn!("读不到登录 shell 的 PATH，用内核自己的 PATH 找命令，npx / uvx 可能找不到");
+    }
     let shutdown = CancellationToken::new();
     let (reg, port_rx) = registry::Registry::new(loaded, login_path, shutdown.clone());
 
