@@ -3,21 +3,21 @@
   <channel>
     <title>MCP Station</title>
     <item>
-      <title>0.2.1</title>
-      <pubDate>Sat, 14 Nov 2026 15:03:39 GMT</pubDate>
-      <sparkle:version>14</sparkle:version>
-      <sparkle:shortVersionString>0.2.1</sparkle:shortVersionString>
+      <title>0.2.2</title>
+      <pubDate>Wed, 30 Dec 2026 05:06:24 GMT</pubDate>
+      <sparkle:version>24</sparkle:version>
+      <sparkle:shortVersionString>0.2.2</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
       <description><![CDATA[
 <ul>
-<li><b>新图标</b>：四块粉彩方块是各个 MCP，中间的黑圆是网关。App 侧边栏的品牌圆标同步换掉。</li>
-<li>「复制配置」生成的客户端名从 <code>mac</code> 改成 <code>station</code>（默认服务）和 <code>station-&lt;服务名&gt;</code>。已经配好的客户端不受影响。</li>
-<li>README 重写：中英文两份，配了界面插图和架构图；加上 MIT 许可证。</li>
+<li><b>开机自启后找得到 <code>npx</code> / <code>uvx</code></b>：开机时系统忙，读登录 shell 的 PATH 会超时，本地 MCP 就起不来。现在等得更久，读不到时会写进日志。</li>
+<li><b>不再频繁写盘</b>：以前每开关一个会话就重写整份会话文件，用久了一天能写好几个 GB。现在会话只放在内存里，空闲 24 小时移除。</li>
+<li><b>调用图</b>：选中的那一小时改成背后一条浅底，和柱子对齐；调用很少的小时也看得见。</li>
 </ul>
-<p>New icon; the client name in &quot;Copy config&quot; is now <code>station</code> instead of <code>mac</code>; README rewritten in English and Chinese; MIT licence.</p>
+<p>Local MCPs using <code>npx</code> / <code>uvx</code> now start reliably after login (reading your shell&#x27;s PATH no longer times out while the system is busy). Sessions are kept in memory instead of being rewritten to disk on every connect, which could add up to gigabytes a day. The selected hour in the calls chart lines up with its bar, and hours with few calls stay visible.</p>
       ]]></description>
-      <enclosure url="https://github.com/yinminqian/mcp-station/releases/download/v0.2.1/MCP-Station.dmg" type="application/octet-stream"
-                 sparkle:edSignature="v1JtxueTdijyrwHQ2UF+QGbrK1W5vBqA/myLSlIp1gKYponhRYScilrUMB9YQd/Nh4SaRWeEALwEzxmyp0zrDA==" length="5897894"/>
+      <enclosure url="https://github.com/yinminqian/mcp-station/releases/download/v0.2.2/MCP-Station.dmg" type="application/octet-stream"
+                 sparkle:edSignature="IUFST6d7SwAcAA08F7gij0QGKFi8JW1nqJSbv0C7c7sWnrDagIMo0WB29Vx7RfYuRvGZKtIEKzJscUzDVwpLBw==" length="5903120"/>
     </item>
   </channel>
 </rss>
